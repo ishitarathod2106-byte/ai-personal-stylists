@@ -19,7 +19,7 @@ app.secret_key = os.environ.get("SECRET_KEY", "development-only-change-me")
 app.config.update(UPLOAD_FOLDER="static/uploads", MAX_CONTENT_LENGTH=10 * 1024 * 1024)
 os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
-ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+ALLOWED_EXTENSIONS = {"jpg", "jpeg", "jfif", "png", "webp"}
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,40}$")
 CATEGORIES = {"Top", "Bottom", "Dress", "Outerwear", "Shoes / accessory"}
 
@@ -98,7 +98,7 @@ def remove_file(path):
 
 def save_valid_image(upload, prefix):
     if not upload or not allowed_file(upload.filename):
-        raise ValueError("Please choose a JPG, PNG, or WebP image.")
+        raise ValueError("Please choose a JPG, JPEG, PNG, or WebP image.")
     filename = f"{prefix}_{uuid.uuid4().hex}_{secure_filename(upload.filename)}"
     path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
     upload.save(path)
