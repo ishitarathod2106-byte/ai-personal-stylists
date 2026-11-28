@@ -170,6 +170,7 @@ def recent_reports(username):
             report["recommendation"] = json.loads(report["recommendation"])
         return reports
     except (pymysql.MySQLError, RuntimeError, json.JSONDecodeError):
+        app.logger.exception("Could not load saved style reports")
         return []
 
 
@@ -183,6 +184,7 @@ def save_report(username, category, palette, advice):
             connection.commit()
         return report_id
     except (pymysql.MySQLError, RuntimeError):
+        app.logger.exception("Could not save a style report")
         return None
 
 
@@ -220,6 +222,7 @@ def register():
         flash("That username is already in use. Please log in instead.", "error")
         return redirect(url_for("home"))
     except (ValueError, RuntimeError, pymysql.MySQLError) as error:
+        app.logger.exception("Could not create an account")
         flash(str(error) if isinstance(error, (ValueError, RuntimeError)) else "Could not create your profile. Please try again.", "error")
         return redirect(url_for("home"))
     finally:
@@ -248,6 +251,7 @@ def login():
                     flash("Incorrect username or password.", "error")
                     return redirect(url_for("home"))
     except (pymysql.MySQLError, RuntimeError):
+        app.logger.exception("Login database request failed")
         flash("The account service is temporarily unavailable. Please try again shortly.", "error")
         return redirect(url_for("home"))
     session.clear(); session.update(username=user["username"], skin_tone=user["skin_tone"], full_profile=f"Saved profile ({user['skin_tone'].title()} undertones)")
@@ -292,6 +296,7 @@ def toggle_favorite(report_id):
                 cursor.execute("UPDATE style_reports SET is_favorite = NOT is_favorite WHERE id=%s AND username=%s", (report_id, session["username"]))
             connection.commit()
     except (pymysql.MySQLError, RuntimeError):
+        app.logger.exception("Could not update a favourite style report")
         flash("Could not update that saved look. Please try again.", "error")
     return redirect(url_for("home"))
 
