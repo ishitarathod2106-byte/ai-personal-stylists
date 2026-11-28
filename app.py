@@ -1,12 +1,13 @@
 import colorsys
-import hmac
 import json
 import os
 import re
+import ssl
 import uuid
 from contextlib import closing
+from urllib.parse import unquote, urlparse
 
-import pymysql
+import pg8000.dbapi
 import requests
 from colorthief import ColorThief
 from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
@@ -26,49 +27,47 @@ CATEGORIES = {"Top", "Bottom", "Dress", "Outerwear", "Shoes / accessory"}
 
 
 def get_db_connection():
-    password = os.environ.get("AIVEN_PASSWORD")
-    if not password:
-        raise RuntimeError("The database is not configured yet.")
-    return pymysql.connect(
-        host=os.environ.get("AIVEN_HOST", "mysql-38dfe19d-ishitarathod2106-26d7.h.aivencloud.com"),
-        port=int(os.environ.get("AIVEN_PORT", "20270")),
-        user=os.environ.get("AIVEN_USER", "avnadmin"), password=password,
-        database=os.environ.get("AIVEN_DATABASE", "defaultdb"), ssl={"ssl": {}},
-        connect_timeout=8, read_timeout=12, write_timeout=12,
-        cursorclass=pymysql.cursors.DictCursor, autocommit=False,
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("The database is not configured yet. Add DATABASE_URL in Render.")
+    parsed = urlparse(database_url)
+    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname or not parsed.username or not parsed.path:
+        raise RuntimeError("DATABASE_URL is not a valid PostgreSQL connection URL.")
+    return pg8000.dbapi.connect(
+        user=unquote(parsed.username), password=unquote(parsed.password or ""),
+        host=parsed.hostname, port=parsed.port or 5432,
+        database=parsed.path.lstrip("/"), ssl_context=ssl.create_default_context(), timeout=8,
     )
 
 
 def database_error_message(error):
     """Give the owner an actionable message without exposing database details."""
-    code = error.args[0] if isinstance(error, pymysql.MySQLError) and error.args else None
-    if code == 1045:
-        return "Database login was rejected. Update AIVEN_PASSWORD in Render with the current Aiven service password."
-    if code in {2002, 2003}:
-        return "The app cannot reach Aiven. Check AIVEN_HOST and AIVEN_PORT against Aiven's Connection information."
-    if code == 1049:
-        return "The configured Aiven database name was not found. Check AIVEN_DATABASE in Render."
-    if code == 1146:
-        return "The users table is missing from the Aiven database. Create/import the app database schema, then try again."
+    message = str(error).lower()
+    if "password authentication failed" in message:
+        return "Database login was rejected. Replace DATABASE_URL with Aiven's current PostgreSQL connection URL."
+    if "could not translate host name" in message or "connection refused" in message:
+        return "The app cannot reach the database. Check the DATABASE_URL copied from Aiven."
     return "The database is unavailable. Check the Render logs for the database error, then try again."
 
 
 def ensure_style_tables(connection):
-    """Add the small, backwards-compatible schema needed by the dashboard."""
+    """Create the small PostgreSQL schema used by the dashboard."""
     with connection.cursor() as cursor:
-        try:
-            cursor.execute("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255) NULL")
-        except pymysql.err.OperationalError as error:
-            if error.args[0] != 1060:  # duplicate column is expected after first run
-                raise
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                username VARCHAR(100) PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                skin_tone VARCHAR(20) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
+        )
         cursor.execute(
             """CREATE TABLE IF NOT EXISTS style_reports (
-                id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(100) NOT NULL,
-                category VARCHAR(40) NOT NULL, colors_json TEXT NOT NULL,
+                id BIGSERIAL PRIMARY KEY, username VARCHAR(100) NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                category VARCHAR(40) NOT NULL, colors_json JSONB NOT NULL,
                 recommendation TEXT NOT NULL, is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                INDEX idx_style_reports_user_created (username, created_at))"""
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"""
         )
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_style_reports_user_created ON style_reports (username, created_at DESC)")
     connection.commit()
 
 
@@ -180,12 +179,15 @@ def recent_reports(username):
             ensure_style_tables(connection)
             with connection.cursor() as cursor:
                 cursor.execute("SELECT id, category, colors_json, recommendation, is_favorite, created_at FROM style_reports WHERE username=%s ORDER BY is_favorite DESC, created_at DESC LIMIT 8", (username,))
-                reports = cursor.fetchall()
+                columns = [column[0] for column in cursor.description]
+                reports = [dict(zip(columns, row)) for row in cursor.fetchall()]
         for report in reports:
-            report["colors"] = json.loads(report.pop("colors_json"))
-            report["recommendation"] = json.loads(report["recommendation"])
+            colors = report.pop("colors_json")
+            report["colors"] = colors if isinstance(colors, list) else json.loads(colors)
+            recommendation = report["recommendation"]
+            report["recommendation"] = recommendation if isinstance(recommendation, dict) else json.loads(recommendation)
         return reports
-    except (pymysql.MySQLError, RuntimeError, json.JSONDecodeError):
+    except (pg8000.dbapi.DatabaseError, RuntimeError, json.JSONDecodeError):
         app.logger.exception("Could not load saved style reports")
         return []
 
@@ -195,11 +197,14 @@ def save_report(username, category, palette, advice):
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
             with connection.cursor() as cursor:
-                cursor.execute("INSERT INTO style_reports (username, category, colors_json, recommendation) VALUES (%s, %s, %s, %s)", (username, category, json.dumps(palette), json.dumps(advice)))
-                report_id = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO style_reports (username, category, colors_json, recommendation) VALUES (%s, %s, %s::jsonb, %s) RETURNING id",
+                    (username, category, json.dumps(palette), json.dumps(advice)),
+                )
+                report_id = cursor.fetchone()[0]
             connection.commit()
         return report_id
-    except (pymysql.MySQLError, RuntimeError):
+    except (pg8000.dbapi.DatabaseError, RuntimeError):
         app.logger.exception("Could not save a style report")
         return None
 
@@ -232,12 +237,12 @@ def register():
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
             with connection.cursor() as cursor:
-                cursor.execute("INSERT INTO users (username, password, password_hash, skin_tone) VALUES (%s, %s, %s, %s)", (username, password_hash, password_hash, tone))
+                cursor.execute("INSERT INTO users (username, password_hash, skin_tone) VALUES (%s, %s, %s)", (username, password_hash, tone))
             connection.commit()
-    except pymysql.err.IntegrityError:
+    except pg8000.dbapi.IntegrityError:
         flash("That username is already in use. Please log in instead.", "error")
         return redirect(url_for("home"))
-    except (ValueError, RuntimeError, pymysql.MySQLError) as error:
+    except (ValueError, RuntimeError, pg8000.dbapi.DatabaseError) as error:
         app.logger.exception("Could not create an account")
         flash(str(error) if isinstance(error, (ValueError, RuntimeError)) else database_error_message(error), "error")
         return redirect(url_for("home"))
@@ -255,20 +260,16 @@ def login():
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
             with connection.cursor() as cursor:
-                cursor.execute("SELECT username, password, password_hash, skin_tone FROM users WHERE username=%s", (username,))
-                user = cursor.fetchone()
+                cursor.execute("SELECT username, password_hash, skin_tone FROM users WHERE username=%s", (username,))
+                row = cursor.fetchone()
+                user = dict(zip([column[0] for column in cursor.description], row)) if row else None
                 valid = bool(user and user.get("password_hash") and check_password_hash(user["password_hash"], password))
-                legacy = bool(user and not valid and hmac.compare_digest(str(user.get("password", "")), password))
-                if legacy:
-                    password_hash = generate_password_hash(password)
-                    cursor.execute("UPDATE users SET password=%s, password_hash=%s WHERE username=%s", (password_hash, password_hash, username))
-                    connection.commit()
-                if not (valid or legacy):
+                if not valid:
                     flash("Incorrect username or password.", "error")
                     return redirect(url_for("home"))
-    except (pymysql.MySQLError, RuntimeError) as error:
+    except (pg8000.dbapi.DatabaseError, RuntimeError) as error:
         app.logger.exception("Login database request failed")
-        flash(database_error_message(error) if isinstance(error, pymysql.MySQLError) else str(error), "error")
+        flash(database_error_message(error) if isinstance(error, pg8000.dbapi.DatabaseError) else str(error), "error")
         return redirect(url_for("home"))
     session.clear(); session.update(username=user["username"], skin_tone=user["skin_tone"], full_profile=f"Saved profile ({user['skin_tone'].title()} undertones)")
     return redirect(url_for("home"))
@@ -311,7 +312,7 @@ def toggle_favorite(report_id):
             with connection.cursor() as cursor:
                 cursor.execute("UPDATE style_reports SET is_favorite = NOT is_favorite WHERE id=%s AND username=%s", (report_id, session["username"]))
             connection.commit()
-    except (pymysql.MySQLError, RuntimeError):
+    except (pg8000.dbapi.DatabaseError, RuntimeError):
         app.logger.exception("Could not update a favourite style report")
         flash("Could not update that saved look. Please try again.", "error")
     return redirect(url_for("home"))
