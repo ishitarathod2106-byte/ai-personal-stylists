@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: ai-personal-stylist
+    runtime: docker
+    healthCheckPath: /
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: AIVEN_PASSWORD
+        sync: false
+      - key: HF_TOKEN
+        sync: false

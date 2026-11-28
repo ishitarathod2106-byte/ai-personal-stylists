@@ -1,0 +1,13 @@
+.git
+.gitignore
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+static/uploads
+ai-personal-stylist
+test_outfit.jfif
+color_test.py
+*.env
+.env*
