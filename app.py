@@ -33,10 +33,15 @@ def get_db_connection():
     parsed = urlparse(database_url)
     if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname or not parsed.username or not parsed.path:
         raise RuntimeError("DATABASE_URL is not a valid PostgreSQL connection URL.")
+    # Aiven's Service URI uses sslmode=require. Encrypt traffic without trying
+    # to validate its provider-specific CA through the host's certificate store.
+    ssl_context = ssl.create_default_context()
+    ssl_context.check_hostname = False
+    ssl_context.verify_mode = ssl.CERT_NONE
     return pg8000.dbapi.connect(
         user=unquote(parsed.username), password=unquote(parsed.password or ""),
         host=parsed.hostname, port=parsed.port or 5432,
-        database=parsed.path.lstrip("/"), ssl_context=ssl.create_default_context(), timeout=8,
+        database=parsed.path.lstrip("/"), ssl_context=ssl_context, timeout=8,
     )
 
 
