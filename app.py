@@ -30,11 +30,27 @@ def get_db_connection():
     if not password:
         raise RuntimeError("The database is not configured yet.")
     return pymysql.connect(
-        host="mysql-38dfe19d-ishitarathod2106-26d7.h.aivencloud.com", port=20270,
-        user="avnadmin", password=password, database="defaultdb", ssl={"ssl": {}},
+        host=os.environ.get("AIVEN_HOST", "mysql-38dfe19d-ishitarathod2106-26d7.h.aivencloud.com"),
+        port=int(os.environ.get("AIVEN_PORT", "20270")),
+        user=os.environ.get("AIVEN_USER", "avnadmin"), password=password,
+        database=os.environ.get("AIVEN_DATABASE", "defaultdb"), ssl={"ssl": {}},
         connect_timeout=8, read_timeout=12, write_timeout=12,
         cursorclass=pymysql.cursors.DictCursor, autocommit=False,
     )
+
+
+def database_error_message(error):
+    """Give the owner an actionable message without exposing database details."""
+    code = error.args[0] if isinstance(error, pymysql.MySQLError) and error.args else None
+    if code == 1045:
+        return "Database login was rejected. Update AIVEN_PASSWORD in Render with the current Aiven service password."
+    if code in {2002, 2003}:
+        return "The app cannot reach Aiven. Check AIVEN_HOST and AIVEN_PORT against Aiven's Connection information."
+    if code == 1049:
+        return "The configured Aiven database name was not found. Check AIVEN_DATABASE in Render."
+    if code == 1146:
+        return "The users table is missing from the Aiven database. Create/import the app database schema, then try again."
+    return "The database is unavailable. Check the Render logs for the database error, then try again."
 
 
 def ensure_style_tables(connection):
@@ -223,7 +239,7 @@ def register():
         return redirect(url_for("home"))
     except (ValueError, RuntimeError, pymysql.MySQLError) as error:
         app.logger.exception("Could not create an account")
-        flash(str(error) if isinstance(error, (ValueError, RuntimeError)) else "Could not create your profile. Please try again.", "error")
+        flash(str(error) if isinstance(error, (ValueError, RuntimeError)) else database_error_message(error), "error")
         return redirect(url_for("home"))
     finally:
         remove_file(path)
@@ -250,9 +266,9 @@ def login():
                 if not (valid or legacy):
                     flash("Incorrect username or password.", "error")
                     return redirect(url_for("home"))
-    except (pymysql.MySQLError, RuntimeError):
+    except (pymysql.MySQLError, RuntimeError) as error:
         app.logger.exception("Login database request failed")
-        flash("The account service is temporarily unavailable. Please try again shortly.", "error")
+        flash(database_error_message(error) if isinstance(error, pymysql.MySQLError) else str(error), "error")
         return redirect(url_for("home"))
     session.clear(); session.update(username=user["username"], skin_tone=user["skin_tone"], full_profile=f"Saved profile ({user['skin_tone'].title()} undertones)")
     return redirect(url_for("home"))
