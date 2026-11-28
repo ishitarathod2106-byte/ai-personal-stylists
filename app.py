@@ -146,8 +146,11 @@ def extract_palette(image_path):
     token = os.environ.get("HF_TOKEN")
     if not token:
         raise RuntimeError("The styling AI is not configured yet.")
-    with open(image_path, "rb") as file:
-        response = requests.post(HF_API_URL, headers={"Authorization": f"Bearer {token}"}, data=file.read(), timeout=90)
+    try:
+        with open(image_path, "rb") as file:
+            response = requests.post(HF_API_URL, headers={"Authorization": f"Bearer {token}"}, data=file.read(), timeout=90)
+    except requests.RequestException as error:
+        raise RuntimeError("The styling AI is taking too long to respond. Please try again in a minute.") from error
     if response.status_code != 200:
         raise RuntimeError("The background-removal service is busy. Please try again in a minute.")
     output_path = f"{image_path}.png"
@@ -311,8 +314,13 @@ def analyze_outfit():
         report_id = save_report(session["username"], category, palette, advice)
         if report_id is None: flash("Your report is ready, but it could not be saved to history this time.", "warning")
         return render_template("report.html", palette=palette, advice=advice, category=category, report_id=report_id)
-    except (ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError, OSError) as error:
+        app.logger.exception("Outfit analysis failed")
         flash(str(error), "error")
+        return redirect(url_for("home"))
+    except Exception:
+        app.logger.exception("Unexpected outfit analysis failure")
+        flash("The outfit could not be analysed this time. Please try a smaller JPG or PNG photo in a moment.", "error")
         return redirect(url_for("home"))
     finally:
         remove_file(path)
