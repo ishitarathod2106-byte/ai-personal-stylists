@@ -8,7 +8,6 @@ from contextlib import closing, contextmanager
 from urllib.parse import unquote, urlparse
 
 import pg8000.dbapi
-import requests
 from colorthief import ColorThief
 from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
 from PIL import Image, UnidentifiedImageError
@@ -21,7 +20,6 @@ app.config.update(UPLOAD_FOLDER="static/uploads", MAX_CONTENT_LENGTH=10 * 1024 *
 os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
-HF_API_URL = "https://api-inference.huggingface.co/models/briaai/RMBG-1.4"
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,40}$")
 CATEGORIES = {"Top", "Bottom", "Dress", "Outerwear", "Shoes / accessory"}
 
@@ -143,31 +141,26 @@ def get_color_name_and_tone(r, g, b):
 
 
 def extract_palette(image_path):
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        raise RuntimeError("The styling AI is not configured yet.")
+    """Extract a useful wardrobe palette locally, without a remote AI dependency."""
     try:
-        with open(image_path, "rb") as file:
-            response = requests.post(HF_API_URL, headers={"Authorization": f"Bearer {token}"}, data=file.read(), timeout=90)
-    except requests.RequestException as error:
-        raise RuntimeError("The styling AI is taking too long to respond. Please try again in a minute.") from error
-    if response.status_code != 200:
-        raise RuntimeError("The background-removal service is busy. Please try again in a minute.")
-    output_path = f"{image_path}.png"
-    try:
-        with open(output_path, "wb") as file:
-            file.write(response.content)
-        with Image.open(output_path) as image:
-            image = image.convert("RGBA")
-            image.thumbnail((180, 180))
-            colors = image.getcolors(maxcolors=180 * 180) or []
+        with Image.open(image_path) as image:
+            image = image.convert("RGB")
+            # Focus on the centre where the garment should be. This reduces
+            # wall/background influence while keeping processing lightweight.
+            width, height = image.size
+            inset_x, inset_y = int(width * .08), int(height * .08)
+            image = image.crop((inset_x, inset_y, width - inset_x, height - inset_y))
+            image.thumbnail((220, 220))
+            quantized = image.quantize(colors=24, method=Image.Quantize.MEDIANCUT)
+            palette_values = quantized.getpalette()
+            colors = quantized.getcolors() or []
     except (UnidentifiedImageError, OSError) as error:
-        raise RuntimeError("The styling AI returned an unreadable image. Try another photo.") from error
-    finally:
-        remove_file(output_path)
+        raise RuntimeError("That outfit photo could not be read. Try another JPG or PNG.") from error
+
     palette = []
-    for _, rgba in sorted(((n, rgba) for n, rgba in colors if rgba[3] > 200), reverse=True):
-        rgb = rgba[:3]
+    for count, palette_index in sorted(colors, reverse=True):
+        rgb_start = palette_index * 3
+        rgb = tuple(palette_values[rgb_start:rgb_start + 3])
         if all(sum((a - b) ** 2 for a, b in zip(rgb, item["rgb"])) ** .5 >= 60 for item in palette):
             name, tone = get_color_name_and_tone(*rgb)
             palette.append({"rgb": rgb, "hex": "#%02x%02x%02x" % rgb, "name": name, "tone": tone})

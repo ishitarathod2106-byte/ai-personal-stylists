@@ -2,5 +2,4 @@ Flask
 pg8000
 Pillow
 colorthief
-requests
 gunicorn
