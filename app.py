@@ -1,200 +1,300 @@
-from flask import Flask, render_template, request, session, redirect, url_for
+import colorsys
+import hmac
+import json
 import os
+import re
+import uuid
+from contextlib import closing
+
 import pymysql
-import colorsys  
-from colorthief import ColorThief
-from PIL import Image
 import requests
+from colorthief import ColorThief
+from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
+from PIL import Image, UnidentifiedImageError
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'fallback_secret_key')
-app.config['UPLOAD_FOLDER'] = 'static/uploads'
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+app.secret_key = os.environ.get("SECRET_KEY", "development-only-change-me")
+app.config.update(UPLOAD_FOLDER="static/uploads", MAX_CONTENT_LENGTH=10 * 1024 * 1024)
+os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
-# --- AIVEN DATABASE CONNECTION ---
+ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+HF_API_URL = "https://api-inference.huggingface.co/models/briaai/RMBG-1.4"
+USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{3,40}$")
+CATEGORIES = {"Top", "Bottom", "Dress", "Outerwear", "Shoes / accessory"}
+
+
 def get_db_connection():
+    password = os.environ.get("AIVEN_PASSWORD")
+    if not password:
+        raise RuntimeError("The database is not configured yet.")
     return pymysql.connect(
-        host='mysql-38dfe19d-ishitarathod2106-26d7.h.aivencloud.com',
-        port=20270,        
-        user='avnadmin',
-        password=os.environ.get("AIVEN_PASSWORD"),  # <-- FIXED: Now securely pulls from Render
-        database='defaultdb',
-        ssl={'ssl': {}},              
-        cursorclass=pymysql.cursors.DictCursor
+        host="mysql-38dfe19d-ishitarathod2106-26d7.h.aivencloud.com", port=20270,
+        user="avnadmin", password=password, database="defaultdb", ssl={"ssl": {}},
+        connect_timeout=8, read_timeout=12, write_timeout=12,
+        cursorclass=pymysql.cursors.DictCursor, autocommit=False,
     )
 
-# --- ADVANCED SKIN TONE ALGORITHM ---
-def get_skin_profile(r, g, b):
-    luminance = (0.299 * r) + (0.587 * g) + (0.114 * b)
-    if luminance > 180: depth = "Fair"
-    elif luminance > 130: depth = "Medium"
-    elif luminance > 80: depth = "Dark"
-    else: depth = "Deep"
 
-    if abs(r - b) < 25: undertone = "NEUTRAL"
-    elif g > b + 15 and r < g + 35: undertone = "OLIVE"
-    elif r > b + 30: undertone = "WARM"
-    else: undertone = "COOL"
-        
+def ensure_style_tables(connection):
+    """Add the small, backwards-compatible schema needed by the dashboard."""
+    with connection.cursor() as cursor:
+        try:
+            cursor.execute("ALTER TABLE users ADD COLUMN password_hash VARCHAR(255) NULL")
+        except pymysql.err.OperationalError as error:
+            if error.args[0] != 1060:  # duplicate column is expected after first run
+                raise
+        cursor.execute(
+            """CREATE TABLE IF NOT EXISTS style_reports (
+                id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(100) NOT NULL,
+                category VARCHAR(40) NOT NULL, colors_json TEXT NOT NULL,
+                recommendation TEXT NOT NULL, is_favorite BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_style_reports_user_created (username, created_at))"""
+        )
+    connection.commit()
+
+
+def allowed_file(filename):
+    return bool(filename and "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS)
+
+
+def remove_file(path):
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def save_valid_image(upload, prefix):
+    if not upload or not allowed_file(upload.filename):
+        raise ValueError("Please choose a JPG, PNG, or WebP image.")
+    filename = f"{prefix}_{uuid.uuid4().hex}_{secure_filename(upload.filename)}"
+    path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+    upload.save(path)
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        # Resizing once keeps the AI request fast and costs no extra server memory.
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            image.thumbnail((1600, 1600))
+            image.save(path, "JPEG", quality=88, optimize=True)
+    except (UnidentifiedImageError, OSError, ValueError) as error:
+        remove_file(path)
+        raise ValueError("That file is not a valid image.") from error
+    return path
+
+
+def get_skin_profile(r, g, b):
+    luminance = .299 * r + .587 * g + .114 * b
+    depth = "Fair" if luminance > 180 else "Medium" if luminance > 130 else "Dark" if luminance > 80 else "Deep"
+    undertone = "NEUTRAL" if abs(r - b) < 25 else "OLIVE" if g > b + 15 and r < g + 35 else "WARM" if r > b + 30 else "COOL"
     return f"{depth} skin with {undertone.title()} undertones", undertone
 
-# --- PERMANENT HSV COLOR ALGORITHM ---
+
 def get_color_name_and_tone(r, g, b):
-    h, s, v = colorsys.rgb_to_hsv(r/255.0, g/255.0, b/255.0)
-    h = h * 360  
-    
-    if v < 0.15: return "Black / Very Dark", "NEUTRAL"
-    if v > 0.9 and s < 0.1: return "Pure White", "NEUTRAL"
-    if s < 0.15:
-        if v > 0.7: return "Light Gray", "NEUTRAL"
-        if v < 0.4: return "Dark Gray / Charcoal", "NEUTRAL"
-        return "Gray", "NEUTRAL"
+    h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+    h *= 360
+    if v < .15: return "Black / Very Dark", "NEUTRAL"
+    if v > .9 and s < .1: return "Pure White", "NEUTRAL"
+    if s < .15: return ("Light Gray" if v > .7 else "Dark Gray / Charcoal" if v < .4 else "Gray"), "NEUTRAL"
+    if h < 15 or h >= 345: base, tone = "Red / Pink", "WARM"
+    elif h < 45: base, tone = "Orange / Brown / Peach", "WARM"
+    elif h < 75: base, tone = "Yellow", "WARM"
+    elif h < 160: base, tone = "Green", "WARM" if h < 120 else "COOL"
+    elif h < 260: base, tone = "Blue", "COOL"
+    elif h < 315: base, tone = "Purple", "COOL"
+    else: base, tone = "Pink / Magenta", "COOL"
+    modifier = "Dark " if v < .4 else "Pale / Pastel " if v > .8 and s < .4 else "Muted / Faded " if s < .4 else ""
+    return modifier + base, tone
 
-    if h < 15 or h >= 345: base_color, tone = "Red / Pink", "WARM"
-    elif 15 <= h < 45: base_color, tone = "Orange / Brown / Peach", "WARM"
-    elif 45 <= h < 75: base_color, tone = "Yellow", "WARM"
-    elif 75 <= h < 160: base_color, tone = "Green", "WARM" if h < 120 else "COOL"
-    elif 160 <= h < 260: base_color, tone = "Blue", "COOL"
-    elif 260 <= h < 315: base_color, tone = "Purple", "COOL"
-    elif 315 <= h < 345: base_color, tone = "Pink / Magenta", "COOL"
-    else: base_color, tone = "Mixed", "NEUTRAL"
 
-    modifier = ""
-    if v < 0.4: modifier = "Dark "
-    elif v > 0.8 and s < 0.4: modifier = "Pale / Pastel "
-    elif s < 0.4: modifier = "Muted / Faded "
+def extract_palette(image_path):
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        raise RuntimeError("The styling AI is not configured yet.")
+    with open(image_path, "rb") as file:
+        response = requests.post(HF_API_URL, headers={"Authorization": f"Bearer {token}"}, data=file.read(), timeout=90)
+    if response.status_code != 200:
+        raise RuntimeError("The background-removal service is busy. Please try again in a minute.")
+    output_path = f"{image_path}.png"
+    try:
+        with open(output_path, "wb") as file:
+            file.write(response.content)
+        with Image.open(output_path) as image:
+            image = image.convert("RGBA")
+            image.thumbnail((180, 180))
+            colors = image.getcolors(maxcolors=180 * 180) or []
+    except (UnidentifiedImageError, OSError) as error:
+        raise RuntimeError("The styling AI returned an unreadable image. Try another photo.") from error
+    finally:
+        remove_file(output_path)
+    palette = []
+    for _, rgba in sorted(((n, rgba) for n, rgba in colors if rgba[3] > 200), reverse=True):
+        rgb = rgba[:3]
+        if all(sum((a - b) ** 2 for a, b in zip(rgb, item["rgb"])) ** .5 >= 60 for item in palette):
+            name, tone = get_color_name_and_tone(*rgb)
+            palette.append({"rgb": rgb, "hex": "#%02x%02x%02x" % rgb, "name": name, "tone": tone})
+        if len(palette) == 3: break
+    if not palette:
+        raise RuntimeError("I could not identify outfit colours. Try a brighter photo with one item in frame.")
+    return palette
 
-    return modifier + base_color, tone
 
-@app.route('/')
+def build_style_advice(palette, user_tone, category):
+    matching = next((color for color in palette if color["tone"] in {user_tone, "NEUTRAL"}), None)
+    hero = (matching or palette[0])["name"]
+    headline = f"{hero} works well with your {user_tone.title()} undertone." if matching else f"{hero} is bold against your {user_tone.title()} undertone—balance it with a neutral near your face."
+    tips = {
+        "Top": "Pair it with dark denim, cream, or charcoal bottoms for an easy repeatable look.",
+        "Bottom": "Use a solid top in ivory, navy, or charcoal so this piece stays the focus.",
+        "Dress": "Add one neutral layer and simple accessories so the colour palette reads intentional.",
+        "Outerwear": "Keep the layer underneath neutral and repeat one colour from this piece in an accessory.",
+        "Shoes / accessory": "Use it as the accent; repeat one small colour detail elsewhere in the outfit.",
+    }
+    return {"headline": headline, "pairing": tips[category], "hero": hero}
+
+
+def recent_reports(username):
+    try:
+        with closing(get_db_connection()) as connection:
+            ensure_style_tables(connection)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT id, category, colors_json, recommendation, is_favorite, created_at FROM style_reports WHERE username=%s ORDER BY is_favorite DESC, created_at DESC LIMIT 8", (username,))
+                reports = cursor.fetchall()
+        for report in reports:
+            report["colors"] = json.loads(report.pop("colors_json"))
+            report["recommendation"] = json.loads(report["recommendation"])
+        return reports
+    except (pymysql.MySQLError, RuntimeError, json.JSONDecodeError):
+        return []
+
+
+def save_report(username, category, palette, advice):
+    try:
+        with closing(get_db_connection()) as connection:
+            ensure_style_tables(connection)
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT INTO style_reports (username, category, colors_json, recommendation) VALUES (%s, %s, %s, %s)", (username, category, json.dumps(palette), json.dumps(advice)))
+                report_id = cursor.lastrowid
+            connection.commit()
+        return report_id
+    except (pymysql.MySQLError, RuntimeError):
+        return None
+
+
+@app.errorhandler(413)
+def file_too_large(_error):
+    flash("Please upload an image smaller than 10 MB.", "error")
+    return redirect(url_for("home"))
+
+
+@app.get("/")
 def home():
-    return render_template('index.html')
+    return render_template("index.html", reports=recent_reports(session["username"]) if "username" in session else [])
 
-@app.route('/register', methods=['POST'])
+
+@app.post("/register")
 def register():
-    username = request.form['username']
-    password = request.form['password']
-    skin_img = request.files.get('skin_photo')
-    
-    if skin_img:
-        skin_path = os.path.join(app.config['UPLOAD_FOLDER'], skin_img.filename)
-        skin_img.save(skin_path)
-        
-        skin_thief = ColorThief(skin_path)
-        skin_r, skin_g, skin_b = skin_thief.get_color(quality=1)
-        full_profile, user_tone = get_skin_profile(skin_r, skin_g, skin_b)
-        
-        connection = get_db_connection()
-        cursor = connection.cursor()
-        sql = "INSERT INTO users (username, password, skin_tone) VALUES (%s, %s, %s)"
-        cursor.execute(sql, (username, password, user_tone))
-        connection.commit()
-        cursor.close()
-        connection.close()
-        
-        session['username'] = username
-        session['skin_tone'] = user_tone
-        session['full_profile'] = full_profile 
-        
-    return redirect(url_for('home'))
+    username, password = request.form.get("username", "").strip(), request.form.get("password", "")
+    if not USERNAME_PATTERN.fullmatch(username):
+        flash("Use 3–40 letters, numbers, dots, hyphens, or underscores for your username.", "error")
+        return redirect(url_for("home"))
+    if len(password) < 8:
+        flash("Use a password with at least 8 characters.", "error")
+        return redirect(url_for("home"))
+    path = None
+    try:
+        path = save_valid_image(request.files.get("skin_photo"), "skin")
+        profile, tone = get_skin_profile(*ColorThief(path).get_color(quality=2))
+        password_hash = generate_password_hash(password)
+        with closing(get_db_connection()) as connection:
+            ensure_style_tables(connection)
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT INTO users (username, password, password_hash, skin_tone) VALUES (%s, %s, %s, %s)", (username, password_hash, password_hash, tone))
+            connection.commit()
+    except pymysql.err.IntegrityError:
+        flash("That username is already in use. Please log in instead.", "error")
+        return redirect(url_for("home"))
+    except (ValueError, RuntimeError, pymysql.MySQLError) as error:
+        flash(str(error) if isinstance(error, (ValueError, RuntimeError)) else "Could not create your profile. Please try again.", "error")
+        return redirect(url_for("home"))
+    finally:
+        remove_file(path)
+    session.clear(); session.update(username=username, skin_tone=tone, full_profile=profile)
+    flash("Your colour profile is ready. Upload your first outfit when you are ready.", "success")
+    return redirect(url_for("home"))
 
-@app.route('/login', methods=['POST'])
+
+@app.post("/login")
 def login():
-    username = request.form['username']
-    password = request.form['password']
-    
-    connection = get_db_connection()
-    cursor = connection.cursor(pymysql.cursors.DictCursor)
-    cursor.execute("SELECT * FROM users WHERE username=%s AND password=%s", (username, password))
-    user = cursor.fetchone()
-    cursor.close()
-    connection.close()
-    
-    if user:
-        session['username'] = user['username']
-        session['skin_tone'] = user['skin_tone']
-        session['full_profile'] = f"Saved Profile ({user['skin_tone']} Undertones)"
-        
-    return redirect(url_for('home'))
+    username, password = request.form.get("username", "").strip(), request.form.get("password", "")
+    try:
+        with closing(get_db_connection()) as connection:
+            ensure_style_tables(connection)
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT username, password, password_hash, skin_tone FROM users WHERE username=%s", (username,))
+                user = cursor.fetchone()
+                valid = bool(user and user.get("password_hash") and check_password_hash(user["password_hash"], password))
+                legacy = bool(user and not valid and hmac.compare_digest(str(user.get("password", "")), password))
+                if legacy:
+                    password_hash = generate_password_hash(password)
+                    cursor.execute("UPDATE users SET password=%s, password_hash=%s WHERE username=%s", (password_hash, password_hash, username))
+                    connection.commit()
+                if not (valid or legacy):
+                    flash("Incorrect username or password.", "error")
+                    return redirect(url_for("home"))
+    except pymysql.MySQLError:
+        flash("The account service is temporarily unavailable. Please try again shortly.", "error")
+        return redirect(url_for("home"))
+    session.clear(); session.update(username=user["username"], skin_tone=user["skin_tone"], full_profile=f"Saved profile ({user['skin_tone'].title()} undertones)")
+    return redirect(url_for("home"))
 
-@app.route('/logout')
+
+@app.get("/logout")
 def logout():
-    session.clear() 
-    return redirect(url_for('home'))
+    session.clear()
+    return redirect(url_for("home"))
 
-@app.route('/upload', methods=['POST'])
-def upload_file():
-    if 'skin_tone' not in session:
-        return "Please log in first!"
-        
-    outfit_img = request.files.get('outfit')
-    
-    if outfit_img:
-        skin_filename = outfit_img.filename
-        skin_path = os.path.join(app.config['UPLOAD_FOLDER'], skin_filename)
-        outfit_img.save(skin_path)
-        
-        # --- HUGGING FACE MICROSERVICE (Replaces local rembg) ---
-        HF_TOKEN = os.environ.get("HF_TOKEN") # Starts with hf_
-        API_URL = "https://api-inference.huggingface.co/models/briaai/RMBG-1.4"
-        headers = {"Authorization": f"Bearer {HF_TOKEN}"}
-        
-        with open(skin_path, 'rb') as f:
-            response = requests.post(API_URL, headers=headers, data=f.read())
-            
-        if response.status_code == 200:
-            nobg_filename = "nobg_" + skin_filename
-            nobg_path = os.path.join(app.config['UPLOAD_FOLDER'], nobg_filename)
-            with open(nobg_path, 'wb') as f:
-                f.write(response.content)
 
-            # Extract Colors 
-            img = Image.open(nobg_path).convert("RGBA")
-            img = img.resize((150, 150)) 
-            colors = img.getcolors(maxcolors=25000)
-            
-            valid_colors = [(count, (r, g, b)) for count, (r, g, b, a) in colors if a > 200]
-            valid_colors.sort(reverse=True)
-            
-            # DISTINCT COLOR FILTER
-            top_3_colors = []
-            for count, (r, g, b) in valid_colors:
-                is_unique = True
-                for _, (saved_r, saved_g, saved_b) in top_3_colors:
-                    color_distance = ((r - saved_r)**2 + (g - saved_g)**2 + (b - saved_b)**2) ** 0.5
-                    if color_distance < 60: 
-                        is_unique = False
-                        break
-                if is_unique:
-                    top_3_colors.append((count, (r, g, b)))
-                if len(top_3_colors) == 3: break
-            
-            user_tone = session['skin_tone']
-            
-            # Build the UI Response dynamically
-            report_html = f"<h3>Your Style Report (Your Tone: {user_tone}):</h3>"
-            report_html += f"<p><b>What the AI sees (Background Erased):</b></p>"
-            report_html += f"<img src='/static/uploads/{nobg_filename}' style='border: 2px solid black; max-width: 250px; background-color: #f0f0f0;'><br><br>"
-            report_html += "<p><b>Dominant Outfit Colors Detected:</b></p><ul>"
-            
-            for count, (r, g, b) in top_3_colors:
-                color_name, outfit_tone = get_color_name_and_tone(r, g, b)
-                if outfit_tone == "NEUTRAL": advice = "Great neutral, very versatile."
-                elif user_tone == outfit_tone: advice = "PERFECT match for your skin tone!"
-                else: advice = "This tone slightly clashes with your complexion."
-                report_html += f"<li><b>{color_name}</b> (RGB: {r},{g},{b}) - {advice}</li>"
-            
-            report_html += "</ul><br><a href='/'>Go Back</a>"
-            
-            try:
-                if os.path.exists(skin_path): os.remove(skin_path)
-            except: pass
-                
-            return report_html
-        else:
-            return f"Error with AI API: {response.status_code} - {response.text}"
-        
-    return "Error uploading file."
+@app.post("/analyze")
+def analyze_outfit():
+    if "skin_tone" not in session:
+        flash("Please log in before analyzing an outfit.", "error")
+        return redirect(url_for("home"))
+    path = None
+    try:
+        category = request.form.get("category", "Top")
+        category = category if category in CATEGORIES else "Top"
+        path = save_valid_image(request.files.get("outfit"), "outfit")
+        palette = extract_palette(path)
+        advice = build_style_advice(palette, session["skin_tone"], category)
+        report_id = save_report(session["username"], category, palette, advice)
+        if report_id is None: flash("Your report is ready, but it could not be saved to history this time.", "warning")
+        return render_template("report.html", palette=palette, advice=advice, category=category, report_id=report_id)
+    except (ValueError, RuntimeError) as error:
+        flash(str(error), "error")
+        return redirect(url_for("home"))
+    finally:
+        remove_file(path)
 
-if __name__ == '__main__':
+
+@app.post("/reports/<int:report_id>/favorite")
+def toggle_favorite(report_id):
+    if "username" not in session: abort(401)
+    try:
+        with closing(get_db_connection()) as connection:
+            ensure_style_tables(connection)
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE style_reports SET is_favorite = NOT is_favorite WHERE id=%s AND username=%s", (report_id, session["username"]))
+            connection.commit()
+    except pymysql.MySQLError:
+        flash("Could not update that saved look. Please try again.", "error")
+    return redirect(url_for("home"))
+
+
+if __name__ == "__main__":
     app.run(debug=True)
