@@ -247,7 +247,7 @@ def login():
                 if not (valid or legacy):
                     flash("Incorrect username or password.", "error")
                     return redirect(url_for("home"))
-    except pymysql.MySQLError:
+    except (pymysql.MySQLError, RuntimeError):
         flash("The account service is temporarily unavailable. Please try again shortly.", "error")
         return redirect(url_for("home"))
     session.clear(); session.update(username=user["username"], skin_tone=user["skin_tone"], full_profile=f"Saved profile ({user['skin_tone'].title()} undertones)")
@@ -291,7 +291,7 @@ def toggle_favorite(report_id):
             with connection.cursor() as cursor:
                 cursor.execute("UPDATE style_reports SET is_favorite = NOT is_favorite WHERE id=%s AND username=%s", (report_id, session["username"]))
             connection.commit()
-    except pymysql.MySQLError:
+    except (pymysql.MySQLError, RuntimeError):
         flash("Could not update that saved look. Please try again.", "error")
     return redirect(url_for("home"))
 
