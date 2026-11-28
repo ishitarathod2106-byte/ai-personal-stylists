@@ -4,7 +4,7 @@ import os
 import re
 import ssl
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from urllib.parse import unquote, urlparse
 
 import pg8000.dbapi
@@ -45,6 +45,16 @@ def get_db_connection():
     )
 
 
+@contextmanager
+def db_cursor(connection):
+    """pg8000 cursors need explicit closing; keep every database route safe."""
+    cursor = connection.cursor()
+    try:
+        yield cursor
+    finally:
+        cursor.close()
+
+
 def database_error_message(error):
     """Give the owner an actionable message without exposing database details."""
     message = str(error).lower()
@@ -57,7 +67,7 @@ def database_error_message(error):
 
 def ensure_style_tables(connection):
     """Create the small PostgreSQL schema used by the dashboard."""
-    with connection.cursor() as cursor:
+    with db_cursor(connection) as cursor:
         cursor.execute(
             """CREATE TABLE IF NOT EXISTS users (
                 username VARCHAR(100) PRIMARY KEY,
@@ -182,7 +192,7 @@ def recent_reports(username):
     try:
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
-            with connection.cursor() as cursor:
+            with db_cursor(connection) as cursor:
                 cursor.execute("SELECT id, category, colors_json, recommendation, is_favorite, created_at FROM style_reports WHERE username=%s ORDER BY is_favorite DESC, created_at DESC LIMIT 8", (username,))
                 columns = [column[0] for column in cursor.description]
                 reports = [dict(zip(columns, row)) for row in cursor.fetchall()]
@@ -201,7 +211,7 @@ def save_report(username, category, palette, advice):
     try:
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
-            with connection.cursor() as cursor:
+            with db_cursor(connection) as cursor:
                 cursor.execute(
                     "INSERT INTO style_reports (username, category, colors_json, recommendation) VALUES (%s, %s, %s::jsonb, %s) RETURNING id",
                     (username, category, json.dumps(palette), json.dumps(advice)),
@@ -241,7 +251,7 @@ def register():
         password_hash = generate_password_hash(password)
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
-            with connection.cursor() as cursor:
+            with db_cursor(connection) as cursor:
                 cursor.execute("INSERT INTO users (username, password_hash, skin_tone) VALUES (%s, %s, %s)", (username, password_hash, tone))
             connection.commit()
     except pg8000.dbapi.IntegrityError:
@@ -264,7 +274,7 @@ def login():
     try:
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
-            with connection.cursor() as cursor:
+            with db_cursor(connection) as cursor:
                 cursor.execute("SELECT username, password_hash, skin_tone FROM users WHERE username=%s", (username,))
                 row = cursor.fetchone()
                 user = dict(zip([column[0] for column in cursor.description], row)) if row else None
@@ -314,7 +324,7 @@ def toggle_favorite(report_id):
     try:
         with closing(get_db_connection()) as connection:
             ensure_style_tables(connection)
-            with connection.cursor() as cursor:
+            with db_cursor(connection) as cursor:
                 cursor.execute("UPDATE style_reports SET is_favorite = NOT is_favorite WHERE id=%s AND username=%s", (report_id, session["username"]))
             connection.commit()
     except (pg8000.dbapi.DatabaseError, RuntimeError):
