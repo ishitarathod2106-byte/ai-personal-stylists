@@ -250,11 +250,11 @@ def register():
             with db_cursor(connection) as cursor:
                 cursor.execute("INSERT INTO users (username, password_hash, skin_tone) VALUES (%s, %s, %s)", (username, password_hash, tone))
             connection.commit()
-    except pg8000.dbapi.IntegrityError:
-        flash("That username is already in use. Please log in instead.", "error")
-        return redirect(url_for("home"))
     except (ValueError, RuntimeError, pg8000.dbapi.DatabaseError) as error:
         app.logger.exception("Could not create an account")
+        if isinstance(error, pg8000.dbapi.DatabaseError) and "23505" in str(error):
+            flash("That username is already in use. Please log in instead.", "error")
+            return redirect(url_for("home"))
         flash(str(error) if isinstance(error, (ValueError, RuntimeError)) else database_error_message(error), "error")
         return redirect(url_for("home"))
     finally:
